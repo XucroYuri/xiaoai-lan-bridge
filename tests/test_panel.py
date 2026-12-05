@@ -113,6 +113,24 @@ class PanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.post("pause"), paused)
         self.assertEqual(await self.post("start"), running)
 
+    async def test_quiet_and_reject_are_idempotent_and_only_affect_selected_room(self):
+        await self.serve(demo=True)
+        first, second, *_ = [d['id'] for d in (await self.state())['devices']]
+        for room in (first, second):
+            await self.post('test', room)
+            await self.post('confirm', room)
+        running = await self.post('start')
+        for room in (first, second):
+            quiet = await self.post('quiet', room)
+            self.assertEqual(await self.post('quiet', room), quiet)
+            self.assertEqual([d['id'] for d in quiet['devices'] if d['quiet']], [room])
+            self.assertEqual(await self.post('resume_room', room), running)
+        await self.post('pause')
+        rejected = await self.post('reject', first)
+        self.assertEqual(await self.post('reject', first), rejected)
+        self.assertEqual([d['id'] for d in rejected['devices'] if d['verified']], [second])
+        await self.post('confirm', first, expect=409)
+
     async def test_cli_awaitable_binds_only_loopback_and_releases_listener(self):
         ready = asyncio.get_running_loop().create_future()
         start = web.TCPSite.start
