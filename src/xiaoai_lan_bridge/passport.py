@@ -4,7 +4,8 @@ from urllib.parse import parse_qs, urljoin, urlsplit
 
 import aiohttp
 from miservice import MiAccount
-from miservice.miaccount import UA_OTP
+from miservice.miaccount import UA_OTP, parse_resp
+from yarl import URL
 
 from .errors import LoginRequired
 
@@ -12,13 +13,17 @@ from .errors import LoginRequired
 _ACCOUNT = 'https://account.xiaomi.com'
 
 
-def _account_path(url: str, path: str) -> bool:
+def _account_path(url: str, path: str | None = None) -> bool:
     try:
         parts = urlsplit(url)
         return (parts.scheme == 'https' and parts.netloc == 'account.xiaomi.com'
-                and parts.path == path and not parts.fragment and not any(c in url for c in '\r\n\\'))
+                and (path is None or parts.path == path) and not parts.fragment and not any(c in url for c in '\r\n\\'))
     except ValueError:
         return False
+
+
+class InteractiveLoginError(LoginRequired):
+    """A safe diagnostic generated during explicit account authentication."""
 
 
 class PassportFlow:
@@ -27,13 +32,31 @@ class PassportFlow:
         self.hint = ''
         self.confirm_url = None
         self.verifying = False
+        self.resume_location = None
 
     def diagnostic(self, service):
         name = '音箱服务' if service == 'micoapi' else '米家设备服务'
-        return LoginRequired(f'{name}授权未完成（{self.stage}）。{self.hint or "请在小米账号官网确认能否正常登录。"}')
+        return InteractiveLoginError(f'{name}授权未完成（{self.stage}）。{self.hint or "请在小米账号官网确认能否正常登录。"}')
 
     def trace(self):
         trace = aiohttp.TraceConfig()
+
+        def checked(url):
+            if not _account_path(str(url)):
+                self.hint = '小米验证页面地址不受支持，请在小米账号官网完成验证。'
+                raise LoginRequired(self.hint)
+
+        async def started(session, context, event):
+            if self.verifying:
+                checked(event.url)
+                context.resume = self.resume_location is not None and event.url == self.resume_location
+                self.resume_location = None
+
+        async def redirected(session, context, event):
+            if self.verifying:
+                target = event.response.headers.get('Location') or event.response.headers.get('URI')
+                if target:
+                    checked(urljoin(str(event.url), target))
 
         async def failed(session, context, event):
             if isinstance(event.exception, (aiohttp.ClientConnectionError, TimeoutError)):
@@ -44,15 +67,30 @@ class PassportFlow:
                 self.hint = '小米暂时限制登录次数，请稍后再试。'
             elif event.response.status >= 500:
                 self.hint = '小米服务暂时不可用，请稍后再试。'
-            if self.verifying:
-                final = str(event.response.url)
-                if _account_path(final, '/fe/service/verifyPhone'):
-                    values = parse_qs(urlsplit(final).query).get('confirmUrl', [])
-                    if len(values) == 1:
-                        url = urljoin(_ACCOUNT, values[0])
-                        if _account_path(url, '/pass/serviceLoginAuth2/end'):
-                            self.confirm_url = url
+            if not self.verifying:
+                return
+            response = event.response
+            final = str(response.url)
+            if _account_path(final, '/fe/service/verifyPhone'):
+                values = parse_qs(urlsplit(final).query).get('confirmUrl', [])
+                url = urljoin(_ACCOUNT, values[0]) if len(values) == 1 else ''
+                if not (getattr(context, 'resume', False) and response.status == 200
+                        and _account_path(url, '/pass/serviceLoginAuth2/end')):
+                    self.hint = '手机号确认页未能核对，请在小米账号官网完成安全验证。'
+                    raise LoginRequired(self.hint)
+                self.confirm_url = url
+            elif event.method == 'POST' and urlsplit(str(event.url)).path in (
+                    '/identity/auth/verifyPhone', '/identity/auth/verifyEmail'):
+                body = parse_resp(await response.read())
+                location = body.get('location') if isinstance(body, dict) else None
+                if response.status != 200 or not isinstance(location, str) or not location or body.get('code') != 0:
+                    raise LoginRequired('验证码未验证成功。')
+                location = urljoin(_ACCOUNT, location)
+                checked(location)
+                self.resume_location = URL(location)
 
+        trace.on_request_start.append(started)
+        trace.on_request_redirect.append(redirected)
         trace.on_request_exception.append(failed)
         trace.on_request_end.append(finished)
         return trace
@@ -101,6 +139,7 @@ class InteractiveAccount(MiAccount):
                 # Some challenges carry an error code. Only a completed, verified
                 # grant is returned; do not reinterpret an error as a success.
                 return await self._verify_otp(data['sid'], target)
+            result = dict(result, notificationUrl=target)
         if data is not None and code == 70016:
             flow.hint = '小米未接受此次认证（70016）。请在小米账号官网核对账号和登录方式。'
         return result
@@ -114,6 +153,7 @@ class InteractiveAccount(MiAccount):
         finally:
             self.flow.verifying = False
             self.flow.confirm_url = None
+            self.flow.resume_location = None
 
     async def _securityTokenService(self, location, nonce, ssecurity):
         self.flow.stage = '获取服务令牌'

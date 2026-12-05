@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, patch
 from urllib.parse import urlencode
 
 from miservice import MiAccount
+from yarl import URL
 
 from xiaoai_lan_bridge.errors import LoginRequired
 from xiaoai_lan_bridge.passport import InteractiveAccount, PassportFlow
@@ -59,7 +60,20 @@ class PassportTests(unittest.IsolatedAsyncioTestCase):
                 config = flow.trace()
                 config.freeze()
                 url = 'https://account.xiaomi.com/fe/service/verifyPhone?' + urlencode({'confirmUrl': destination})
-                await config.on_request_end.send(None, None, SimpleNamespace(response=SimpleNamespace(url=url, status=200)))
+                response = SimpleNamespace(url=url, status=200)
+                event = SimpleNamespace(response=response, method='GET', url=URL(url))
+                if destination != end:
+                    with self.assertRaises(LoginRequired):
+                        await config.on_request_end.send(None, SimpleNamespace(resume=True), event)
+                    self.assertIsNone(flow.confirm_url)
+                    continue
+                for resume, status in [(False, 200), (True, 429), (True, 500)]:
+                    response.status = status
+                    with self.assertRaises(LoginRequired):
+                        await config.on_request_end.send(None, SimpleNamespace(resume=resume), event)
+                    self.assertIsNone(flow.confirm_url)
+                response.status = 200
+                await config.on_request_end.send(None, SimpleNamespace(resume=True), event)
                 sent = []
 
                 @asynccontextmanager
@@ -78,3 +92,28 @@ class PassportTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(await account._serviceLogin('serviceLogin?sid=micoapi'), {'code': 0})
                 self.assertEqual(sent, [end] * count)
                 self.assertEqual(prompt.call_count, int(destination == end))
+
+    async def test_ticket_receipt_and_redirects_must_be_verified(self):
+        flow = PassportFlow()
+        flow.verifying = True
+        trace = flow.trace()
+        trace.freeze()
+        origin = 'https://account.xiaomi.com'
+        url = URL(origin + '/identity/auth/verifyPhone')
+        for body, valid in [(b'{"code":1,"location":"/next"}', False),
+                            (b'{"code":0,"location":"/next"}', True)]:
+            response = SimpleNamespace(url=url, status=200, read=AsyncMock(return_value=body))
+            event = SimpleNamespace(response=response, method='POST', url=url)
+            if valid:
+                await trace.on_request_end.send(None, SimpleNamespace(), event)
+                ctx = SimpleNamespace()
+                await trace.on_request_start.send(None, ctx, SimpleNamespace(url=URL(origin + '/next')))
+                self.assertTrue(ctx.resume)
+                self.assertIsNone(flow.resume_location)
+            else:
+                with self.assertRaises(LoginRequired):
+                    await trace.on_request_end.send(None, SimpleNamespace(), event)
+                self.assertIsNone(flow.resume_location)
+        with self.assertRaises(LoginRequired):
+            await trace.on_request_redirect.send(None, SimpleNamespace(), SimpleNamespace(
+                url=url, response=SimpleNamespace(headers={'Location': 'https://other.invalid/'})))

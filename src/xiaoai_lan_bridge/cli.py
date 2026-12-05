@@ -13,6 +13,7 @@ from .config import BridgeConfig, initialize_config, load_config, suggested_spea
 from .errors import BridgeError, ConfigurationError, LoginRequired
 from .gateway import ChatGateway
 from .instance import exclusive_voice
+from .passport import InteractiveLoginError
 from .routing import resolve_voice_gateway
 from .runtime import BridgeRuntime, select_speakers
 from .xiaomi import XiaomiClient
@@ -107,6 +108,8 @@ async def _execute(args: argparse.Namespace) -> None:
         async with XiaomiClient(config.token_path, username, secret, allow_login=True) as xiaomi:
             try:
                 speakers = await xiaomi.list_speakers()
+            except InteractiveLoginError:
+                raise
             except LoginRequired:
                 raise LoginRequired("会话文件已保存，但音箱列表未接受这次授权。请在米家 App 核对绑定账号。") from None
             except BridgeError as exc:
