@@ -35,6 +35,7 @@ class PassportTests(unittest.IsolatedAsyncioTestCase):
         challenge = 'https://account.xiaomi.com/fe/service/identity/authStart?context=test'
         account = InteractiveAccount(None, 'test', 'test', token_store=None)
         account.flow = PassportFlow()
+        account.requested_sid = 'micoapi'
         for code, target, allowed in [(81003, challenge, True), (70016, challenge, False),
                                       (81003, 'https://other.invalid/check', False)]:
             with self.subTest(code=code, target=target):
@@ -56,6 +57,7 @@ class PassportTests(unittest.IsolatedAsyncioTestCase):
                 account = InteractiveAccount(None, 'test', 'test', token_store=None)
                 account.token = {'deviceId': 'synthetic'}
                 account.flow = flow = PassportFlow()
+                account.requested_sid = 'micoapi'
                 flow.verifying = True
                 config = flow.trace()
                 config.freeze()

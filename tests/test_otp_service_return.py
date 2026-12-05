@@ -16,7 +16,8 @@ from xiaoai_lan_bridge.xiaomi import XiaomiClient
 
 class ServiceReturnTests(unittest.IsolatedAsyncioTestCase):
     async def test_verified_return_requires_fresh_grant_and_separate_signed_exchange(self):
-        for mode in ('redirect', 'direct', 'fragment', 'wrong_service', 'rejected_ticket', 'no_grant'):
+        for mode in ('redirect', 'direct', 'fragment', 'port', 'grant_fragment', 'wrong_service', 'wrong_sid', 'wrong_grant_sid',
+                     'empty_query', 'rejected_ticket', 'no_grant'):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
                 await self.run_flow(mode, Path(directory)/'synthetic.json')
 
@@ -25,6 +26,8 @@ class ServiceReturnTests(unittest.IsolatedAsyncioTestCase):
         endpoints = {'micoapi': 'https://api2.mina.mi.com/sts', 'xiaomiio': 'https://sts.api.io.mi.com/sts'}
         resume = account_url + '/pass/serviceLoginAuth2/end?session=test'
         returned = endpoints['xiaomiio' if mode == 'wrong_service' else 'micoapi'] + '?ticket=test'
+        if mode == 'port':
+            returned = returned.replace('.com/', '.com:443/')
         requests = []
         verified = False
 
@@ -43,10 +46,17 @@ class ServiceReturnTests(unittest.IsolatedAsyncioTestCase):
             if url.path == '/pass/serviceLogin':
                 sid = url.query['sid']
                 if not verified or mode == 'no_grant':
-                    body = dict(code=1, sid=sid, qs='fixture', _sign='fixture', callback=endpoints[sid])
+                    body = dict(code=1, sid='xiaomiio' if mode == 'wrong_sid' else sid, qs='fixture',
+                                _sign='fixture', callback=endpoints[sid])
                 else:
                     body = dict(code=0, userId='42', passToken='test', location=endpoints[sid]+'?a=1',
                                 nonce=1, ssecurity='AQID')
+                    if mode == 'wrong_grant_sid':
+                        body['sid'] = 'xiaomiio'
+                    if sid == 'micoapi' and mode == 'grant_fragment':
+                        body['location'] += '#fixture'
+                    if mode == 'empty_query':
+                        body['location'] = endpoints[sid]
             elif url.path == '/pass/serviceLoginAuth2':
                 body = dict(code=81003, notificationUrl='/fe/service/identity/authStart')
             elif url.path == '/identity/list':
@@ -74,7 +84,7 @@ class ServiceReturnTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(InteractiveAccount, 'request', new=transport), patch('xiaoai_lan_bridge.xiaomi.getpass', return_value='synthetic') as otp:
             client = XiaomiClient(path, 'synthetic-user', 'synthetic-value', allow_login=True)
-            if mode in ('redirect', 'direct', 'fragment'):
+            if mode in ('redirect', 'direct', 'fragment', 'port', 'grant_fragment'):
                 async with client:
                     pass
                 self.assertEqual(set(json.loads(path.read_text())), {'userId', 'deviceId', 'micoapi', 'xiaomiio'})
@@ -85,4 +95,4 @@ class ServiceReturnTests(unittest.IsolatedAsyncioTestCase):
                         self.fail('unverified account')
                 self.assertFalse(path.exists())
                 self.assertFalse(any(r[3] for r in requests))
-            self.assertEqual(otp.call_count, 1)
+            self.assertEqual(otp.call_count, 0 if mode == 'wrong_sid' else 1)

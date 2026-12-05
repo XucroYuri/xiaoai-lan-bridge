@@ -23,7 +23,10 @@ def _matches_callback(url: str, endpoint: str | None) -> bool:
     if not endpoint:
         return False
     try:
-        return not any(c in url for c in '\r\n\\') and URL(url).with_query(None).with_fragment(None) == URL(endpoint)
+        candidate, expected = urlsplit(url), urlsplit(endpoint)
+        return (not any(c in url for c in '\r\n\\') and candidate.scheme == 'https'
+                and candidate.netloc.lower() in (expected.netloc, expected.netloc + ':443')
+                and candidate.path == expected.path)
     except (TypeError, ValueError):
         return False
 
@@ -126,6 +129,12 @@ class PassportFlow:
 class InteractiveAccount(MiAccount):
     """Use the SDK for authentication, OTP and service-token verification."""
     flow: PassportFlow
+    requested_sid: str
+
+    async def login(self, sid):
+        self.requested_sid = sid
+        self.flow.callback = None
+        return await super().login(sid)
 
     async def _serviceLogin(self, uri, data=None):
         flow = self.flow
@@ -146,9 +155,15 @@ class InteractiveAccount(MiAccount):
             flow.hint = '验证码已验证，但小米尚未完成会话授权。'
         if data is not None:
             flow.stage = '校验账号和密码'
+            if data.get('sid') != self.requested_sid:
+                flow.hint = '小米返回的服务标识与本次请求不符，已停止授权。'
+                raise LoginRequired(flow.hint)
         result = await super()._serviceLogin(uri, data)
         if not isinstance(result, dict):
             return result
+        if 'sid' in result and result['sid'] != self.requested_sid:
+            flow.hint = '小米返回的服务标识与本次请求不符，已停止授权。'
+            raise LoginRequired(flow.hint)
         code = result.get('code')
         if code == 70022:
             flow.hint = '小米暂时限制登录次数（70022），请稍后再试。'
@@ -157,7 +172,7 @@ class InteractiveAccount(MiAccount):
             flow.hint = '小米要求图形验证。请先在 account.xiaomi.com 完成官方验证，勿连续尝试密码。'
             raise LoginRequired(flow.hint)
         if data is not None and code in (0, 81003) and result.get('notificationUrl'):
-            expected = _SERVICE_CALLBACKS.get(data.get('sid'))
+            expected = _SERVICE_CALLBACKS.get(self.requested_sid)
             flow.callback = expected if _matches_callback(data.get('callback', ''), expected) else None
             target = urljoin(_ACCOUNT, str(result['notificationUrl']))
             if not _account_path(target, '/fe/service/identity/authStart') and not _account_path(target, '/identity/authStart'):
@@ -167,7 +182,7 @@ class InteractiveAccount(MiAccount):
             if result.get('code') != 0:
                 # Some challenges carry an error code. Only a completed, verified
                 # grant is returned; do not reinterpret an error as a success.
-                return await self._verify_otp(data['sid'], target)
+                return await self._verify_otp(self.requested_sid, target)
             result = dict(result, notificationUrl=target)
         if data is not None and code == 70016:
             flow.hint = '小米未接受此次认证（70016）。请在小米账号官网核对账号和登录方式。'
@@ -187,7 +202,10 @@ class InteractiveAccount(MiAccount):
             if (type(code) is not int or code != 0 or grant.get('notificationUrl')
                     or not _matches_callback(grant.get('location', ''), self.flow.callback)):
                 raise LoginRequired(self.flow.hint) from None
-            return grant
+            location = urlsplit(grant['location'])
+            if not location.query:
+                raise LoginRequired(self.flow.hint) from None
+            return dict(grant, location=location._replace(fragment='').geturl())
         finally:
             self.flow.verifying = False
             self.flow.confirm_url = None
