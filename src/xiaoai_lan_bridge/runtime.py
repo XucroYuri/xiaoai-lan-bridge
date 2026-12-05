@@ -6,8 +6,8 @@ import hashlib
 import logging
 import time
 import unicodedata
-from collections import deque
-from dataclasses import dataclass
+from collections import OrderedDict
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from .config import BridgeConfig, SpeakerConfig
@@ -15,6 +15,29 @@ from .errors import BridgeError, ConfigurationError, LoginRequired
 from .models import Speaker, VoiceEvent
 
 _LOG = logging.getLogger(__name__)
+_SEPARATORS = " \t,。!?:、"
+_CANCEL_PHRASES = {"取消回答", "不用回答了"}
+
+
+def _identity(event: VoiceEvent) -> bytes:
+    if event.request_id:
+        key = f"request\0{event.request_id}"
+    else:
+        key = f"utterance\0{event.timestamp_ms}\0{event.text}"
+    return hashlib.sha256(key.encode("utf-8", "surrogatepass")).digest()
+
+
+@dataclass
+class _DeviceState:
+    timestamp_ms: int
+    generation: int = 0
+    quiet: bool = False
+    # None at the watermark means distinct records tied and neither may speak.
+    identity: bytes | None = None
+    # Cloud IDs can recur with revised text or timestamps. Keep only their digests.
+    seen_ids: OrderedDict[bytes, float] = field(default_factory=OrderedDict, repr=False)
+    pending: tuple[VoiceEvent, str] | None = field(default=None, repr=False)
+    active: asyncio.Task[None] | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -73,9 +96,7 @@ class BridgeRuntime:
         self.dry_run = dry_run
         self.clock = clock
         self.started_ms = int(clock() * 1000)
-        self._seen: dict[str, set[str]] = {s.speaker.mina_id: set() for s in selected}
-        self._seen_order: dict[str, deque[str]] = {s.speaker.mina_id: deque() for s in selected}
-        self._latest: dict[str, int] = {s.speaker.mina_id: self.started_ms for s in selected}
+        self._devices = {s.speaker.mina_id: _DeviceState(self.started_ms) for s in selected}
         self._healthy: dict[str, bool] = {s.speaker.mina_id: False for s in selected}
         self._poll_failures: dict[str, int] = {}
         self._retry_at: dict[str, float] = {}
@@ -85,25 +106,35 @@ class BridgeRuntime:
         self._device_locks = {item.speaker.mina_id: asyncio.Lock() for item in selected}
         self._gateway_lock = asyncio.Lock()
 
-    def _remember(self, event: VoiceEvent) -> bool:
-        # Hash content, and never persist or log it. Request IDs may be absent.
-        if event.request_id:
-            key = f"request\0{event.request_id}"
-        else:
-            key = f"utterance\0{event.timestamp_ms}\0{event.text}"
-        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
-        cache = self._seen[event.speaker_id]
-        if digest in cache:
-            return False
-        order = self._seen_order[event.speaker_id]
-        if len(order) >= 256:
-            cache.remove(order.popleft())
-        order.append(digest)
-        cache.add(digest)
-        return True
+    def _invalidate(self, device_id: str) -> bool:
+        """Advance the generation and withdraw queued or running work in this room."""
+        state = self._devices[device_id]
+        state.generation += 1
+        active = state.active
+        had_work = state.pending is not None or (active is not None and not active.done())
+        state.pending = None
+        state.active = None
+        queue = self._queues[device_id]
+        if not queue.empty():
+            queue.get_nowait()
+            queue.task_done()
+        # A pre-TTS refresh can discover its own replacement. It will check the
+        # generation before sending, without cancelling itself or its worker.
+        if active is not None and not active.done() and active is not asyncio.current_task():
+            active.cancel()
+        return had_work
+
+    def set_quiet(self, device_id: str, quiet: bool) -> None:
+        state = self._devices[device_id]
+        if state.quiet != quiet:
+            self._invalidate(device_id)
+            state.quiet = quiet
+            state.timestamp_ms = max(state.timestamp_ms, int(self.clock() * 1000))
+            state.identity = None
+            self._healthy[device_id] = False
 
     def accept(self, selected: SelectedSpeaker, event: VoiceEvent) -> bool:
-        """Ingest one fresh event, recording unrelated commands for suppression."""
+        """Return whether a question was taken or an explicit cancel withdrew one."""
         device_id = selected.speaker.mina_id
         if event.speaker_id != device_id or not isinstance(event.timestamp_ms, int) or not isinstance(event.text, str):
             return False
@@ -112,48 +143,79 @@ class BridgeRuntime:
             return False
         if now_ms - event.timestamp_ms > self.config.event_max_age * 1000:
             return False
-        if not self._remember(event):
+        state = self._devices[device_id]
+        if state.quiet:
             return False
-        if event.timestamp_ms < self._latest[device_id]:
+        identity = _identity(event)
+        if event.request_id:
+            # Keep hashes only through the freshness window, including clock skew.
+            now = time.monotonic()
+            while state.seen_ids and next(iter(state.seen_ids.values())) <= now:
+                state.seen_ids.popitem(last=False)
+            if identity in state.seen_ids:
+                return False
+            if len(state.seen_ids) >= 4096:
+                self._invalidate(device_id)
+                return False
+            state.seen_ids[identity] = now + self.config.event_max_age + 10
+        if event.timestamp_ms < state.timestamp_ms:
             return False
-        self._latest[device_id] = event.timestamp_ms
+        if event.timestamp_ms == state.timestamp_ms:
+            if state.identity is not None and state.identity != identity:
+                state.identity = None
+                self._invalidate(device_id)
+            return False
+
+        had_work = self._invalidate(device_id)
+        state.timestamp_ms = event.timestamp_ms
+        state.identity = identity
         text = unicodedata.normalize("NFKC", event.text).strip()
-        separators = " \t,。!?:、"
         if text.startswith("小爱同学"):
-            text = text.removeprefix("小爱同学").lstrip(separators)
+            text = text.removeprefix("小爱同学").lstrip(_SEPARATORS)
         trigger = unicodedata.normalize("NFKC", self.config.trigger)
-        if text[:len(trigger)].casefold() != trigger.casefold():
-            return False
-        question = text[len(trigger):].lstrip(separators).strip()
-        if not question or len(question) > self.config.max_question_chars:
+        tail = text[len(trigger):]
+        triggered = text[:len(trigger)].casefold() == trigger.casefold()
+        if trigger[-1].isascii() and trigger[-1].isalnum() and tail[:1].isascii() and tail[:1].isalnum():
+            triggered = False
+        question = tail.lstrip(_SEPARATORS).strip() if triggered else text
+        if (
+            text.rstrip(_SEPARATORS + ".") in _CANCEL_PHRASES
+            or question.rstrip(_SEPARATORS + ".") in _CANCEL_PHRASES
+        ):
+            if had_work:
+                _LOG.info("已取消该音箱待处理的 AI 回答。")
+            return had_work
+        if not triggered or not question or len(question) > self.config.max_question_chars:
             return False
         if self.dry_run:
             _LOG.info("「%s」检测到 AI 前缀。", selected.config.name)
             return True
-        queue = self._queues[device_id]
-        if queue.full():
-            queue.get_nowait()
-            queue.task_done()
-        queue.put_nowait((event, question))
+        state.pending = (event, question)
+        self._queues[device_id].put_nowait(state.pending)
         return True
+
+    async def _read_events(self, selected: SelectedSpeaker) -> None:
+        records = await self.xiaomi.conversation(selected.speaker)
+        for event in sorted(records, key=lambda record: record.timestamp_ms):
+            self.accept(selected, event)
 
     async def poll_once(self, selected: SelectedSpeaker) -> None:
         device_id = selected.speaker.mina_id
-        if self.clock() < self._retry_at.get(device_id, 0):
+        if self._devices[device_id].quiet or self.clock() < self._retry_at.get(device_id, 0):
             return
         try:
             async with self._device_locks[device_id]:
-                records = await self.xiaomi.conversation(selected.speaker)
+                await self._read_events(selected)
                 self._healthy[device_id] = True
                 self._poll_failures.pop(device_id, None)
                 self._retry_at.pop(device_id, None)
-                for event in sorted(records, key=lambda record: record.timestamp_ms):
-                    self.accept(selected, event)
         except LoginRequired:
             self._healthy[device_id] = False
+            self._invalidate(device_id)
             raise
-        except BridgeError:
+        except (BridgeError, TimeoutError):
             self._healthy[device_id] = False
+            self._invalidate(device_id)
             failures = self._poll_failures.get(device_id, 0) + 1
             self._poll_failures[device_id] = failures
             delay = min(300, max(self.config.poll_interval, 5) * (2 ** min(failures - 1, 6)))
@@ -169,14 +231,47 @@ class BridgeRuntime:
             delay = self._retry_at.get(device_id, 0) - self.clock()
             await asyncio.sleep(max(self.config.poll_interval, delay))
 
+    def _current(self, event: VoiceEvent, generation: int) -> bool:
+        return (
+            self._devices[event.speaker_id].generation == generation
+            and self._healthy[event.speaker_id]
+            and not asyncio.current_task().cancelling()
+            and int(self.clock() * 1000) - event.timestamp_ms <= self.config.event_max_age * 1000
+        )
+
     async def process_queued(self, selected: SelectedSpeaker, event: VoiceEvent, question: str) -> None:
+        state = self._devices[selected.speaker.mina_id]
+        if state.pending != (event, question):
+            return
+        state.pending = None
+        generation = state.generation
+        if not self._current(event, generation):
+            return
+
+        # Cancel this child, including its lock or HTTP await, without killing
+        # the long-lived worker which must pick up the next question.
+        worker = asyncio.current_task()
+        task = asyncio.create_task(self._deliver(selected, event, question, generation))
+        state.active = task
+        remaining = self.config.event_max_age + event.timestamp_ms / 1000 - self.clock()
+        try:
+            async with asyncio.timeout(remaining):
+                await task
+                if worker.cancelling():
+                    raise asyncio.CancelledError
+        except asyncio.CancelledError:
+            if worker.cancelling() or state.generation == generation:
+                raise
+        except TimeoutError:
+            _LOG.info("AI 回答已过期。")
+        finally:
+            if state.active is task:
+                state.active = None
+
+    async def _deliver(self, selected: SelectedSpeaker, event: VoiceEvent, question: str, generation: int) -> None:
         device_id = selected.speaker.mina_id
         async with self._gateway_lock:
-            if not self._healthy[device_id] or self._latest[device_id] > event.timestamp_ms:
-                _LOG.info("音箱出现新指令或无法读取，跳过过期回答。")
-                return
-            if int(self.clock() * 1000) - event.timestamp_ms > self.config.event_max_age * 1000:
-                _LOG.info("AI 请求已过期，跳过。")
+            if not self._current(event, generation):
                 return
             try:
                 reply = await self.gateway.answer(device_id, question)
@@ -186,34 +281,37 @@ class BridgeRuntime:
             except Exception:
                 _LOG.error("AI 网关发生异常，已跳过本次播报。")
                 return
-            async with self._device_locks[device_id]:
-                # Recheck just before TTS. The service can publish newer native
-                # requests while the gateway is generating an answer.
-                if not self._healthy[device_id] or self._latest[device_id] > event.timestamp_ms:
-                    return
-                try:
-                    records = await self.xiaomi.conversation(selected.speaker)
-                except LoginRequired:
-                    raise
-                except BridgeError:
-                    self._healthy[device_id] = False
-                    _LOG.warning("播报前无法确认音箱的最新对话，已跳过回答。")
-                    return
-                for record in sorted(records, key=lambda record: record.timestamp_ms):
-                    self.accept(selected, record)
-                if self._latest[device_id] > event.timestamp_ms:
-                    _LOG.info("「%s」已有新指令，跳过旧回答。", selected.config.name)
-                    return
-                if int(self.clock() * 1000) - event.timestamp_ms > self.config.event_max_age * 1000:
-                    _LOG.info("AI 回答已过期，跳过播报。")
-                    return
-                try:
-                    await self.xiaomi.speak(selected.speaker, reply, selected.config.tts_mode)
-                    _LOG.info("「%s」的播报请求已受理。", selected.config.name)
-                except LoginRequired:
-                    raise
-                except BridgeError:
-                    _LOG.warning("小米播报未确认，已跳过自动重试。")
+        if not isinstance(reply, str) or not reply.strip():
+            return
+
+        async with self._device_locks[device_id]:
+            if not self._current(event, generation):
+                return
+            try:
+                await self._read_events(selected)
+            except LoginRequired:
+                raise
+            except (BridgeError, TimeoutError):
+                self._healthy[device_id] = False
+                self._invalidate(device_id)
+                _LOG.warning("播报前无法确认音箱的最新对话，已跳过回答。")
+                return
+
+        # The read lock ends before TTS: polling can invalidate a delivery
+        # even if Xiaomi has received it and its acknowledgement is delayed.
+        if not self._current(event, generation):
+            return
+        try:
+            await self.xiaomi.speak(selected.speaker, reply, selected.config.tts_mode)
+        except LoginRequired:
+            raise
+        except (BridgeError, TimeoutError):
+            _LOG.warning("小米播报未确认，已跳过自动重试。")
+            return
+        if self._current(event, generation):
+            if self.config.history_turns:
+                self.gateway.commit_turn(device_id, question, reply)
+            _LOG.info("「%s」的播报请求已受理。", selected.config.name)
 
     async def _worker(self, selected: SelectedSpeaker) -> None:
         queue = self._queues[selected.speaker.mina_id]

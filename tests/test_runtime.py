@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 from xiaoai_lan_bridge.config import BridgeConfig, SpeakerConfig, load_config
 from xiaoai_lan_bridge.errors import ConfigurationError, XiaomiError
@@ -96,15 +96,30 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.selected = SelectedSpeaker(self.speaker, self.speaker_config)
         self.xiaomi = type('Xiaomi', (), {})()
         self.xiaomi.conversation = AsyncMock(return_value=[])
-        self.xiaomi.speak = AsyncMock()
+        self.xiaomi.speak = AsyncMock(return_value=None)
+        self.xiaomi.player_stop = AsyncMock()
         self.gateway = type('Gateway', (), {})()
         self.gateway.answer = AsyncMock(return_value='人工智能回答')
+        self.gateway.commit_turn = Mock()
         self.runtime = BridgeRuntime(config([self.speaker_config]), [self.selected], self.xiaomi, self.gateway, clock=self.clock)
         self.runtime._healthy[self.speaker.mina_id] = True
         self.clock.value = 1001.0
 
     def event(self, text, timestamp=1001000, request_id='id-1', speaker='mina-b'):
         return VoiceEvent(speaker, text, timestamp, request_id)
+
+    async def process_next(self, selected=None):
+        selected = selected or self.selected
+        queue = self.runtime._queues[selected.speaker.mina_id]
+        event, question = await queue.get()
+        try:
+            await self.runtime.process_queued(selected, event, question)
+        finally:
+            queue.task_done()
+
+    async def stop_task(self, task):
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
     async def test_no_action_for_original_smarthome_command_or_startup_history(self):
         self.assertFalse(self.runtime.accept(self.selected, self.event('打开客厅灯')))
@@ -130,27 +145,73 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.runtime.accept(self.selected, self.event('问问人工智能未来', timestamp=1070000)))
         self.assertFalse(self.runtime.accept(self.selected, self.event('问问人工智能其他设备', timestamp=1050000, speaker='other')))
 
-    async def test_new_native_command_during_generation_prevents_speech(self):
+    async def test_same_millisecond_records_fail_closed_in_either_batch_order(self):
+        ai = self.event('问问人工智能你好')
+        native = self.event('打开客厅灯', request_id='id-2')
+        another_ai = self.event('问问人工智能另一条', request_id='id-3')
+        for records in ([ai, native], [native, ai], [ai, another_ai]):
+            with self.subTest(records=records):
+                self.clock.value = 1000.0
+                self.runtime = BridgeRuntime(config([self.speaker_config]), [self.selected], self.xiaomi,
+                                             self.gateway, clock=self.clock)
+                self.clock.value = 1001.0
+                self.xiaomi.conversation.return_value = records
+                await self.runtime.poll_once(self.selected)
+                self.assertTrue(self.runtime._queues['mina-b'].empty())
+                self.assertFalse(self.runtime.accept(self.selected, ai))
+        self.gateway.answer.assert_not_called()
+        self.xiaomi.speak.assert_not_called()
+
+    async def test_duplicate_id_different_text_and_late_event_do_not_displace_ai(self):
+        original = self.event('问问人工智能你好', timestamp=1001500)
+        self.clock.value = 1002.0
+        self.assertTrue(self.runtime.accept(self.selected, original))
+        for duplicate_ms in (1001500, 1001600):
+            self.assertFalse(self.runtime.accept(self.selected, self.event('停止播放', timestamp=duplicate_ms)))
+        self.assertFalse(self.runtime.accept(self.selected, self.event('不用回答了', request_id='late')))
+        self.assertFalse(self.runtime.accept(self.selected, self.event('问问人工智能迟到', request_id='late')))
+
+        await self.process_next()
+        self.gateway.answer.assert_awaited_once_with('mina-b', '你好')
+        self.xiaomi.speak.assert_awaited_once_with(self.speaker, '人工智能回答', 'auto')
+        self.xiaomi.player_stop.assert_not_called()
+
+    async def test_duplicate_id_cannot_replay_after_many_distinct_records(self):
+        native = self.event('关灯')
+        self.assertFalse(self.runtime.accept(self.selected, native))
+        self.clock.value += 1
+        for index in range(1, 257):
+            self.assertFalse(self.runtime.accept(self.selected, self.event('打开灯', 1001000 + index, str(index))))
+        self.assertFalse(self.runtime.accept(self.selected, self.event('问问人工智能重放', 1002000)))
+        self.assertTrue(self.runtime._queues['mina-b'].empty())
+        self.gateway.answer.assert_not_called()
+
+    async def test_native_tie_in_later_poll_cancels_running_answer(self):
         entered = asyncio.Event()
-        release = asyncio.Event()
+        cancelled = asyncio.Event()
 
         async def slow_answer(*_):
             entered.set()
-            await release.wait()
-            return '过期的答案'
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
 
         self.gateway.answer.side_effect = slow_answer
         original = self.event('问问人工智能你好')
-        self.assertTrue(self.runtime.accept(self.selected, original))
-        event, question = self.runtime._queues['mina-b'].get_nowait()
-        self.runtime._queues['mina-b'].task_done()
-        task = asyncio.create_task(self.runtime.process_queued(self.selected, event, question))
-        await entered.wait()
-        self.clock.value = 1002.0
-        self.assertFalse(self.runtime.accept(self.selected, self.event('打开客厅灯', timestamp=1002000, request_id='id-2')))
-        release.set()
-        await task
+        self.xiaomi.conversation.return_value = [original]
+        await self.runtime.poll_once(self.selected)
+        task = asyncio.create_task(self.process_next())
+        self.addAsyncCleanup(self.stop_task, task)
+        await asyncio.wait_for(entered.wait(), 1)
+        native = self.event('打开客厅灯', request_id='id-2')
+        self.xiaomi.conversation.return_value = [original, native]
+        await self.runtime.poll_once(self.selected)
+        await asyncio.wait_for(cancelled.wait(), 1)
+        await asyncio.wait_for(task, 1)
         self.xiaomi.speak.assert_not_called()
+        self.xiaomi.player_stop.assert_not_called()
 
     async def test_refresh_before_speaking_catches_new_command(self):
         original = self.event('问问人工智能你好')
@@ -171,6 +232,179 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await self.runtime.process_queued(self.selected, event, question)
         self.xiaomi.speak.assert_not_awaited()
         self.assertFalse(self.runtime._healthy['mina-b'])
+
+    async def test_queued_answer_waiting_for_gateway_is_cancelled_by_native_event(self):
+        other = SelectedSpeaker(Speaker('客厅', 'S12', 'mina-a', 'miot-a'), SpeakerConfig('客厅', 'S12'))
+        self.clock.value = 1000.0
+        self.runtime = BridgeRuntime(config([self.speaker_config, other.config]), [self.selected, other],
+                                     self.xiaomi, self.gateway, clock=self.clock)
+        self.clock.value = 1001.0
+        gateway_started = asyncio.Event()
+        release_gateway = asyncio.Event()
+
+        async def answer(device_id, question):
+            if device_id == other.speaker.mina_id:
+                gateway_started.set()
+                await release_gateway.wait()
+            return question
+
+        self.gateway.answer.side_effect = answer
+        self.xiaomi.conversation.return_value = [self.event('问问人工智能客厅', speaker='mina-a')]
+        await self.runtime.poll_once(other)
+        other_task = asyncio.create_task(self.process_next(other))
+        self.addAsyncCleanup(self.stop_task, other_task)
+        await asyncio.wait_for(gateway_started.wait(), 1)
+        self.xiaomi.conversation.return_value = [self.event('问问人工智能卧室')]
+        await self.runtime.poll_once(self.selected)
+
+        waiting_for_gateway = asyncio.Event()
+        original_acquire = self.runtime._gateway_lock.acquire
+
+        async def acquire():
+            waiting_for_gateway.set()
+            return await original_acquire()
+
+        self.runtime._gateway_lock.acquire = acquire
+        waiting_task = asyncio.create_task(self.process_next())
+        self.addAsyncCleanup(self.stop_task, waiting_task)
+        await asyncio.wait_for(waiting_for_gateway.wait(), 1)
+        self.clock.value = 1002.0
+        self.xiaomi.conversation.return_value = [self.event('关闭卧室灯', 1002000, 'native')]
+        await self.runtime.poll_once(self.selected)
+        await asyncio.wait_for(waiting_task, 1)
+        self.assertFalse(other_task.done())
+        self.xiaomi.conversation.return_value = []
+        release_gateway.set()
+        await asyncio.wait_for(other_task, 1)
+        self.gateway.answer.assert_awaited_once_with('mina-a', '客厅')
+        self.xiaomi.speak.assert_awaited_once_with(other.speaker, '客厅', 'auto')
+        self.xiaomi.player_stop.assert_not_called()
+
+    async def test_a_room_waiting_for_tts_does_not_hold_the_gateway(self):
+        other = SelectedSpeaker(Speaker('客厅', 'S12', 'mina-a', 'miot-a'), SpeakerConfig('客厅', 'S12'))
+        self.clock.value = 1000.0
+        self.runtime = BridgeRuntime(config([other.config, self.speaker_config]), [other, self.selected],
+                                     self.xiaomi, self.gateway, clock=self.clock)
+        self.clock.value = 1001.0
+        other_tts_started = asyncio.Event()
+
+        async def speak(speaker, *_):
+            if speaker == other.speaker:
+                other_tts_started.set()
+                await asyncio.Future()
+
+        self.xiaomi.speak.side_effect = speak
+        self.xiaomi.conversation.return_value = [self.event('问问人工智能客厅', speaker='mina-a')]
+        await self.runtime.poll_once(other)
+        blocked_tts = asyncio.create_task(self.process_next(other))
+        self.addAsyncCleanup(self.stop_task, blocked_tts)
+        await asyncio.wait_for(other_tts_started.wait(), 1)
+        self.xiaomi.conversation.return_value = [self.event('问问人工智能卧室')]
+        await self.runtime.poll_once(self.selected)
+        await asyncio.wait_for(self.process_next(), 1)
+        self.xiaomi.speak.assert_awaited_with(self.speaker, '人工智能回答', 'auto')
+        self.assertFalse(blocked_tts.done())
+
+    async def test_cancellation_during_tts_ack_discards_the_turn(self):
+        self.runtime.config = replace(self.runtime.config, history_turns=2)
+        original = self.event('问问人工智能你好')
+        self.assertTrue(self.runtime.accept(self.selected, original))
+        tts_started = asyncio.Event()
+        tts_cancelled = asyncio.Event()
+
+        async def speak(*_):
+            tts_started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                tts_cancelled.set()
+                # A client may return a successful ack while cancellation races.
+                return
+
+        self.xiaomi.speak.side_effect = speak
+        task = asyncio.create_task(self.process_next())
+        self.addAsyncCleanup(self.stop_task, task)
+        await asyncio.wait_for(tts_started.wait(), 1)
+        self.clock.value = 1002.0
+        self.xiaomi.conversation.return_value = [self.event('小爱同学，不用回答了。', 1002000, 'cancel')]
+        await asyncio.wait_for(self.runtime.poll_once(self.selected), 1)
+        await asyncio.wait_for(tts_cancelled.wait(), 1)
+        await asyncio.wait_for(task, 1)
+        self.gateway.commit_turn.assert_not_called()
+        self.xiaomi.player_stop.assert_not_called()
+
+    async def test_external_shutdown_propagates_cancellation(self):
+        entered = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def answer(*_):
+            entered.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                cancelled.set()
+                return '返回发生在取消期间'
+
+        self.gateway.answer.side_effect = answer
+        self.assertTrue(self.runtime.accept(self.selected, self.event('问问人工智能你好')))
+        task = asyncio.create_task(self.process_next())
+        self.addAsyncCleanup(self.stop_task, task)
+        await asyncio.wait_for(entered.wait(), 1)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertTrue(cancelled.is_set())
+        self.xiaomi.speak.assert_not_called()
+
+    async def test_expiration_closes_unfinished_model_await(self):
+        self.runtime.config = replace(self.runtime.config, event_max_age=0.05)
+        cancelled = asyncio.Event()
+
+        async def answer(*_):
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        self.gateway.answer.side_effect = answer
+        self.assertTrue(self.runtime.accept(self.selected, self.event('问问人工智能你好')))
+        await asyncio.wait_for(self.process_next(), 1)
+        self.assertTrue(cancelled.is_set())
+        self.xiaomi.speak.assert_not_called()
+
+    async def test_cancellation_phrases_are_scoped_to_pending_bridge_work(self):
+        for index, phrase in enumerate(('取消回答', '小爱同学，不用回答了。', '问问人工智能：取消回答'), 1):
+            with self.subTest(phrase=phrase):
+                self.clock.value += 1
+                timestamp = int(self.clock() * 1000)
+                self.assertFalse(self.runtime.accept(self.selected, self.event(phrase, timestamp, f'idle-{index}')))
+                self.assertTrue(self.runtime.accept(self.selected, self.event('问问人工智能你好', timestamp + 1, f'ai-{index}')))
+                self.assertTrue(self.runtime.accept(self.selected, self.event(phrase, timestamp + 2, f'cancel-{index}')))
+                self.assertTrue(self.runtime._queues['mina-b'].empty())
+        self.gateway.answer.assert_not_called()
+        self.xiaomi.speak.assert_not_called()
+        self.xiaomi.player_stop.assert_not_called()
+
+    async def test_cancel_words_are_exact_even_with_an_overlapping_trigger(self):
+        self.runtime.config = replace(self.runtime.config, trigger='取消')
+        self.assertTrue(self.runtime.accept(self.selected, self.event('取消「取消回答」是什么意思')))
+        self.assertTrue(self.runtime.accept(self.selected, self.event('取消回答', 1001001, 'cancel')))
+        self.assertTrue(self.runtime._queues['mina-b'].empty())
+        self.assertTrue(self.runtime.accept(self.selected, self.event('取消，不用回答了是什么意思', 1001002, 'question')))
+        await self.process_next()
+        self.gateway.answer.assert_awaited_once_with('mina-b', '不用回答了是什么意思')
+
+    async def test_generic_native_stop_does_not_become_a_bridge_command(self):
+        for index, command in enumerate(('停止', '关闭', '停止播放', '打开灯', '取消'), 1):
+            with self.subTest(command=command):
+                timestamp = 1001000 + 2 * index
+                self.assertTrue(self.runtime.accept(self.selected, self.event('问问人工智能你好', timestamp, f'ai-{index}')))
+                self.assertFalse(self.runtime.accept(self.selected, self.event(command, timestamp + 1, f'cmd-{index}')))
+                self.assertTrue(self.runtime._queues['mina-b'].empty())
+        self.gateway.answer.assert_not_called()
+        self.xiaomi.speak.assert_not_called()
+        self.xiaomi.player_stop.assert_not_called()
 
     async def test_failed_poll_uses_backoff_and_suspends_answers(self):
         self.xiaomi.conversation.side_effect = XiaomiError('network')

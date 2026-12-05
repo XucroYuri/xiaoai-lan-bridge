@@ -1,0 +1,93 @@
+:root {
+  color-scheme: light;
+  --page: #edf4f0;
+  --surface: #ffffff;
+  --ink: #142e25;
+  --muted: #405a50;
+  --accent: #155d48;
+  --accent-strong: #0a4634;
+  --line: #bccdc4;
+  --wait: #825211;
+  --focus: #76420a;
+  font-family: "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+  color: var(--ink);
+  background: var(--page);
+  font-size: 16px;
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; line-height: 1.65; }
+.frame { width: min(100% - 2rem, 46rem); margin-inline: auto; }
+.topbar { border-bottom: 1px solid var(--line); }
+.topbar-inner { min-height: 4rem; display: flex; align-items: center; gap: 1rem; justify-content: space-between; }
+.brand { font-size: 1.14rem; font-weight: 700; letter-spacing: .04em; }
+.demo { color: var(--muted); border: 1px solid var(--line); border-radius: 4px; padding: .03rem .55rem; }
+
+main { padding: clamp(1.5rem, 5vw, 3.5rem) 0 3rem; }
+.lead {
+  position: relative;
+  overflow-wrap: anywhere;
+  padding: clamp(1.2rem, 5vw, 2.3rem);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-top: 4px solid var(--accent);
+  border-radius: 10px;
+}
+.state-marker { width: .8rem; height: .8rem; border-radius: 50%; background: var(--wait); margin-bottom: .9rem; }
+.state-marker.on { background: var(--accent); }
+h1, h2, p { margin: 0; }
+h1 { font-size: clamp(1.65rem, 5vw, 2.4rem); line-height: 1.35; font-weight: 750; text-wrap: balance; }
+h2 { font-size: 1.14rem; font-weight: 700; line-height: 1.4; }
+.lead > p:not(.feedback) { margin-top: .65rem; color: var(--muted); max-width: 37rem; }
+.controls { margin-top: 1.15rem; }
+.controls:empty { display: none; }
+button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 48px;
+  padding: .5rem 1rem;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  font: inherit;
+  font-weight: 650;
+  color: white;
+  background: var(--accent);
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: #234b332c;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+button:hover, button:active { background: var(--accent-strong); }
+button.secondary { color: var(--accent-strong); background: var(--surface); border-color: var(--line); }
+button.secondary:hover, button.secondary:active { background: var(--page); border-color: var(--accent); }
+button:disabled { color: var(--muted); background: var(--page); border-color: var(--line); cursor: wait; }
+:focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }
+.skip { position: absolute; left: 1rem; top: .5rem; transform: translateY(-200%); background: var(--surface); color: var(--ink); padding: .65rem; z-index: 2; }
+.skip:focus { transform: translateY(0); }
+
+.command { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; margin-top: 1rem; }
+code { font-family: ui-monospace, monospace; overflow-wrap: anywhere; font-size: .93em; }
+.command code { display: inline-block; border: 1px solid var(--line); padding: .65rem .8rem; border-radius: 6px; }
+.feedback { color: var(--accent-strong); margin-top: .85rem; min-height: 1.65em; }
+.feedback:empty { margin-top: 0; min-height: 0; }
+
+main section + section { margin-top: 1.6rem; }
+.device-list { margin: .55rem 0 0; padding: 0; list-style: none; border-top: 1px solid var(--line); }
+.device { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: .65rem 1rem; padding: .86rem 0; border-bottom: 1px solid var(--line); }
+.device p { overflow-wrap: anywhere; }
+.device-name { font-weight: 650; }
+.device-status { color: var(--muted); }
+.device-controls { display: flex; flex-wrap: wrap; gap: 8px; }
+.use { border-left: 3px solid var(--accent); padding: .25rem 0 .25rem .95rem; }
+.voice-example { font-weight: 650; margin-top: .45rem; }
+.voice-note { color: var(--muted); margin-top: .35rem; }
+
+@media (max-width: 32rem) {
+  .device { grid-template-columns: 1fr; }
+  .controls button { width: 100%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none; }
+}

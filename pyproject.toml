@@ -15,8 +15,14 @@ dependencies = [
     "miservice==3.0.1",
 ]
 
+[project.optional-dependencies]
+test = ["hypothesis>=6.100,<7"]
+
 [project.scripts]
 xiaoai-lan = "xiaoai_lan_bridge.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+xiaoai_lan_bridge = ["web/*.html", "web/*.css", "web/*.js"]

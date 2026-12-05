@@ -9,10 +9,12 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
+import secrets
 import stat
-import tempfile
 import time
 from typing import Self, TypeVar
+import zlib
 
 import aiohttp
 from miservice import MiAccount, MiIOService, MiNAService
@@ -27,57 +29,99 @@ _MIOT_PREFERRED = {'L05B', 'LX04'}
 _LOGIN_REQUIRED = '小米会话无效或缺少服务令牌，请通过 CLI 登录。'
 _REQUEST_FAILED = '小米云请求失败。'
 _INVALID_RESPONSE = '小米云返回了无法识别的数据。'
+_DEVICE_CONFLICT = '小米云会话的设备信息与请求不符。'
 _TIMEOUT = aiohttp.ClientTimeout(total=30)
+_MAX_RESPONSE_BYTES = 1024 * 1024
+_MAX_RECORDS = 64
+_MAX_REQUEST_ID = 256
+_SURROGATE = re.compile(r'[\ud800-\udfff]')
+_AUTH_MESSAGE = re.compile(
+    r'(?:auth(?:entication)? failed|login required|not logged in|session expired|'
+    r'(?:invalid|expired) (?:service ?)?token|(?:service ?)?token (?:invalid|expired))\b', re.I,
+)
+_SERVICES = ('micoapi', 'xiaomiio')
 _PRIVATE_REQUEST = ContextVar('xiaomi_private_request', default=False)
 _T = TypeVar('_T')
 
 
+def _service_cache(token: dict) -> dict:
+    return {key: token[key] for key in ('userId', 'deviceId', *_SERVICES) if key in token}
+
+
 class _TokenStore:
-    """Persist MiService's native plaintext JSON using a private atomic replacement."""
+    """Store plaintext JSON under trusted ancestors, with the final directory pinned for I/O."""
 
     def __init__(self, path: Path):
         self.path = path
+
+    @contextmanager
+    def _directory(self) -> Iterator[int]:
+        fd = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            if info.st_uid not in (0, os.geteuid()) or info.st_mode & 0o022:
+                raise ConfigurationError('小米令牌目录须由本用户或系统拥有，且仅所有者可写。')
+            yield fd
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _check_file(info: os.stat_result) -> None:
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
+            raise ConfigurationError('小米令牌须为本用户拥有的单链接普通文件。')
 
     async def load_token(self) -> dict | None:
         return await asyncio.to_thread(self._load)
 
     def _load(self) -> dict | None:
         try:
-            fd = os.open(self.path, os.O_RDONLY | os.O_NONBLOCK)
-            with os.fdopen(fd, encoding='utf-8') as stream:
-                mode = os.fstat(fd).st_mode
-                if not stat.S_ISREG(mode):
-                    raise ConfigurationError('小米令牌路径须指向普通文件。')
-                if stat.S_IMODE(mode) != 0o600:
-                    os.fchmod(fd, 0o600)
-                value = json.load(stream)
+            with self._directory() as directory:
+                fd = os.open(self.path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
+                with os.fdopen(fd, encoding='utf-8') as stream:
+                    info = os.fstat(fd)
+                    self._check_file(info)
+                    if stat.S_IMODE(info.st_mode) != 0o600:
+                        os.fchmod(fd, 0o600)
+                    value = json.load(stream)
         except (FileNotFoundError, ValueError, RecursionError):
             return None
         except OSError:
             raise ConfigurationError('无法读取本地小米令牌文件。') from None
-        return value if isinstance(value, dict) else None
+        return _service_cache(value) if isinstance(value, dict) else None
 
     async def save_token(self, token: dict | None = None) -> None:
         await asyncio.to_thread(self._save, token)
 
     def _save(self, token: dict | None) -> None:
+        name = self.path.name
         try:
-            if token is None:
-                self.path.unlink(missing_ok=True)
+            if token is not None:
+                self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with self._directory() as directory:
+                try:
+                    existing = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    self._check_file(existing)
+                if token is None:
+                    os.unlink(name, dir_fd=directory)
+                    return
+                temporary = '.xiaomi-token-' + secrets.token_hex(16)
+                fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+                try:
+                    with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                        os.fchmod(fd, 0o600)
+                        json.dump(_service_cache(token), stream, ensure_ascii=False)
+                        stream.flush()
+                        os.fsync(fd)
+                    os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+                except BaseException:
+                    os.unlink(temporary, dir_fd=directory)
+                    raise
+        except (OSError, TypeError, ValueError) as exc:
+            if token is None and isinstance(exc, FileNotFoundError):
                 return
-            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            fd, temporary = tempfile.mkstemp(dir=self.path.parent, prefix='.xiaomi-token-')
-            try:
-                with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-                    os.fchmod(stream.fileno(), 0o600)
-                    json.dump(token, stream, ensure_ascii=False)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                os.replace(temporary, self.path)
-            except BaseException:
-                Path(temporary).unlink(missing_ok=True)
-                raise
-        except (OSError, TypeError, ValueError):
             raise ConfigurationError('无法保存本地小米令牌文件。') from None
 
 
@@ -141,12 +185,37 @@ async def _safe(operation: Awaitable[_T]) -> _T:
         raise XiaomiError(_REQUEST_FAILED) from None
 
 
+async def _read_json_body(response: aiohttp.ClientResponse) -> object:
+    encoding = response.headers.get('Content-Encoding', 'identity').strip().lower()
+    if encoding not in ('identity', 'gzip', 'deflate'):
+        raise XiaomiError(_INVALID_RESPONSE)
+    # Bound the decoder's output itself, including on older supported aiohttp releases.
+    decoder = None if encoding == 'identity' else zlib.decompressobj(31 if encoding == 'gzip' else 15)
+    raw = bytearray()
+    received = 0
+    try:
+        async for chunk in response.content.iter_chunked(16 * 1024):
+            received += len(chunk)
+            if received > _MAX_RESPONSE_BYTES:
+                raise XiaomiError(_INVALID_RESPONSE)
+            if decoder:
+                chunk = decoder.decompress(chunk, _MAX_RESPONSE_BYTES + 1 - len(raw))
+            if len(raw) + len(chunk) > _MAX_RESPONSE_BYTES:
+                raise XiaomiError(_INVALID_RESPONSE)
+            raw.extend(chunk)
+        if decoder and (not decoder.eof or decoder.unused_data):
+            raise XiaomiError(_INVALID_RESPONSE)
+        return json.loads(raw)
+    except (ValueError, RecursionError, zlib.error):
+        raise XiaomiError(_INVALID_RESPONSE) from None
+
+
 async def _response_json(response: aiohttp.ClientResponse, require_code: bool) -> dict:
-    if response.status in (401, 403):
+    if response.status == 401:
         raise LoginRequired(_LOGIN_REQUIRED)
     if response.status != 200:
         raise XiaomiError(_REQUEST_FAILED)
-    body = await response.json(content_type=None)
+    body = await _read_json_body(response)
     if not isinstance(body, dict):
         raise XiaomiError(_INVALID_RESPONSE)
     code = body.get('code', None if require_code else 0)
@@ -157,11 +226,10 @@ async def _response_json(response: aiohttp.ClientResponse, require_code: bool) -
             if type(ack['code']) is not int or ack['code'] != 0:
                 raise XiaomiError(_REQUEST_FAILED)
         return body
+    if code in (401, '401'):
+        raise LoginRequired(_LOGIN_REQUIRED)
     message = body.get('message')
-    auth_error = isinstance(message, str) and any(
-        word in message.lower() for word in ('auth', 'login', 'invalid token', 'token expired', 'servicetoken')
-    )
-    if code in (401, 403, '401', '403') or auth_error:
+    if code not in (403, '403') and isinstance(message, str) and _AUTH_MESSAGE.match(message.strip()):
         raise LoginRequired(_LOGIN_REQUIRED)
     raise XiaomiError(_REQUEST_FAILED)
 
@@ -175,31 +243,32 @@ class _Account(MiAccount):
         self._login_lock = asyncio.Lock()
         self._rejected: set[str] = set()
 
-    async def login(self, sid: str, *, persist: bool = True) -> bool:
+    async def login(self, sid: str, *other_sids: str) -> bool:
         if not self.can_login:
             raise LoginRequired(_LOGIN_REQUIRED)
-        previous = self.token or {}
-        # OTP needs cookies across account.xiaomi.com requests. This short-lived
-        # session is never used for any speaker or conversation request.
-        try:
-            with _private_cloud_logs():
-                async with aiohttp.ClientSession(timeout=_TIMEOUT) as session:
-                    auth = MiAccount(session, self.username, self.password, token_store=None, otp_callback=_read_otp)
-                    if _identifier(previous.get('deviceId')):
-                        auth.token = {'deviceId': previous['deviceId']}
-                        if _decimal_or_identifier(previous.get('userId')) and _identifier(previous.get('passToken')):
-                            auth.token.update(userId=previous['userId'], passToken=previous['passToken'])
-                    success = await auth.login(sid)
-        except Exception:
-            raise LoginRequired(_LOGIN_REQUIRED) from None
-        if not success or not _has_service(auth.token, sid):
-            raise LoginRequired(_LOGIN_REQUIRED)
-        token = auth.token
-        if previous and _decimal_or_identifier(previous.get('userId')) != _decimal_or_identifier(token['userId']):
-            raise LoginRequired('小米授权返回了不同的账号，请重新登录。')
-        token = previous | token
-        if persist:
-            await self.token_store.save_token(token)
+        token = (self.token or {}).copy()
+        # Both grants share the SDK's in-memory passToken and OTP cookies.
+        with _private_cloud_logs():
+            async with aiohttp.ClientSession(timeout=_TIMEOUT) as session:
+                auth = MiAccount(session, self.username, self.password, token_store=None, otp_callback=_read_otp)
+                if 'deviceId' in token:
+                    auth.token = {'deviceId': token['deviceId']}
+                for service in (sid, *other_sids):
+                    try:
+                        granted = await auth.login(service)
+                    except Exception:
+                        raise LoginRequired(_LOGIN_REQUIRED) from None
+                    if not granted or not _has_service(auth.token, service):
+                        raise LoginRequired(_LOGIN_REQUIRED)
+                    device_id = _identifier(auth.token.get('deviceId'))
+                    if not device_id:
+                        raise LoginRequired(_LOGIN_REQUIRED)
+                    user = auth.token['userId']
+                    if 'userId' in token and _decimal_or_identifier(token['userId']) != _decimal_or_identifier(user):
+                        raise LoginRequired('小米授权返回了不同的账号，请重新登录。')
+                    token.update(userId=user, deviceId=device_id)
+                    token[service] = auth.token[service]
+        await self.token_store.save_token(token)
         self.token = token
         return True
 
@@ -239,29 +308,43 @@ class _Account(MiAccount):
         raise LoginRequired(_LOGIN_REQUIRED)
 
 
-def _matches_device(payload: dict, speaker: Speaker) -> bool:
-    for scope in (payload, payload.get('device'), payload.get('deviceInfo')):
-        if not isinstance(scope, dict):
-            continue
-        if scope is not payload and scope.get('id') not in (None, ''):
-            if _decimal_or_identifier(scope['id']) not in (speaker.mina_id, speaker.miot_did):
-                return False
+def _matches_device(payload: dict, speaker: Speaker, *, require_id: bool = False) -> bool:
+    """Check every populated identity field in this object and its device descriptors."""
+    matched_id = False
+    scopes = [payload]
+    while scopes:
+        scope = scopes.pop()
         for key, value in scope.items():
             key = key.lower().replace('_', '')
+            if key in ('device', 'deviceinfo') and isinstance(value, dict):
+                scopes.append(value)
+                continue
+            if value is None or value == '':
+                continue
+            if key == 'hardware':
+                actual = _identifier(value)
+                if not actual or actual.upper() != speaker.hardware.upper():
+                    return False
+                continue
             if key in ('deviceid', 'minaid', 'minadid', 'minadeviceid', 'speakerid'):
-                expected = speaker.mina_id
+                expected = (speaker.mina_id,)
             elif key in ('did', 'miotid', 'miotdid', 'miotdeviceid'):
-                expected = speaker.miot_did
+                expected = (speaker.miot_did,)
+            elif key == 'id' and scope is not payload:
+                # A bare id belongs to the device only inside a device descriptor.
+                expected = (speaker.mina_id, speaker.miot_did)
             else:
                 continue
-            if value is not None and value != '' and _decimal_or_identifier(value) != expected:
+            actual = _decimal_or_identifier(value)
+            if not actual or actual not in expected:
                 return False
-    return True
+            matched_id = True
+    return matched_id or not require_id
 
 
 def _events(body: dict, speaker: Speaker) -> list[VoiceEvent]:
     if not _matches_device(body, speaker):
-        return []
+        raise XiaomiError(_DEVICE_CONFLICT)
     data = body.get('data')
     if isinstance(data, str):
         try:
@@ -271,26 +354,39 @@ def _events(body: dict, speaker: Speaker) -> list[VoiceEvent]:
     if not isinstance(data, dict):
         raise XiaomiError(_INVALID_RESPONSE)
     if not _matches_device(data, speaker):
-        return []
+        raise XiaomiError(_DEVICE_CONFLICT)
     records = data.get('records')
-    if not isinstance(records, list):
+    if not isinstance(records, list) or len(records) > _MAX_RECORDS:
         raise XiaomiError(_INVALID_RESPONSE)
+    # A mixed page needs a matching device ID on each usable row.
+    rows = [record for record in records if isinstance(record, dict)]
+    has_conflict = any(not _matches_device(row, speaker) for row in rows)
     events = []
-    for record in records:
-        if not isinstance(record, dict) or not _matches_device(record, speaker):
+    for row in rows:
+        if has_conflict and not _matches_device(row, speaker, require_id=True):
             continue
-        query = record.get('query')
-        stamp = record.get('time')
-        if isinstance(stamp, str) and stamp.isascii() and stamp.isdecimal():
-            try:
-                stamp = int(stamp)
-            except ValueError:
-                continue
-        if not isinstance(query, str) or not query.strip() or type(stamp) is not int or stamp <= 0:
-            continue
-        request_id = record.get('requestId')
-        events.append(VoiceEvent(speaker.mina_id, query, stamp, request_id if isinstance(request_id, str) else ''))
+        event = _voice_event(row, speaker)
+        if event is not None:
+            events.append(event)
+    if has_conflict and not events:
+        raise XiaomiError(_DEVICE_CONFLICT)
     return events
+
+
+def _voice_event(record: dict, speaker: Speaker) -> VoiceEvent | None:
+    query = record.get('query')
+    stamp = record.get('time')
+    if isinstance(stamp, str) and len(stamp) <= 20 and stamp.isascii() and stamp.isdecimal():
+        stamp = int(stamp)
+    if type(stamp) is not int or not 0 < stamp < (1 << 63) or not isinstance(query, str):
+        return None
+    query = ' '.join(query.split())
+    if not query or _SURROGATE.search(query):
+        return None
+    request_id = record.get('requestId')
+    request_id = request_id.strip() if isinstance(request_id, str) else ''
+    request_id = _identifier(request_id) if len(request_id) <= _MAX_REQUEST_ID else ''
+    return VoiceEvent(speaker.mina_id, query, stamp, request_id)
 
 
 class XiaomiClient:
@@ -313,14 +409,12 @@ class XiaomiClient:
         async with self._lifecycle:
             if self._session is not None:
                 return self
-            session = aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar(), timeout=_TIMEOUT)
+            session = aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar(), timeout=_TIMEOUT,
+                                            auto_decompress=False, headers={'Accept-Encoding': 'gzip, deflate'})
             try:
                 account = _Account(session, self._username, self._password, self._store, self._allow_login)
-                if account.can_login:
-                    # An explicit login uses the supplied account. Commit both grants
-                    # together, even if an old cache happens to contain both SIDs.
-                    await account.login('micoapi', persist=False)
-                    await account.login('xiaomiio')
+                if self._allow_login:
+                    await account.login(*_SERVICES)
                 else:
                     account.token = await self._store.load_token()
                     await account.require_token('micoapi')
@@ -362,10 +456,12 @@ class XiaomiClient:
         return speakers
 
     async def conversation(self, speaker: Speaker) -> list[VoiceEvent]:
-        """Read the requested speaker's history and discard conflicting device IDs.
+        """Read history for a speaker selected with unique hardware in the account.
 
-        If Xiaomi omits the device fields, only the request cookie associates the
-        result with this speaker. Its origin cannot be independently confirmed.
+        Older responses omit device fields. For these the caller relies on complete
+        discovery and Xiaomi honoring this request's hardware and deviceId cookie.
+        This cannot independently establish the origin of an unmarked record. A
+        page with conflicts requires a matching device ID on each usable record.
         """
         params = {'source': 'dialogu', 'hardware': speaker.hardware,
                   'timestamp': time.time_ns() // 1_000_000, 'limit': 2}

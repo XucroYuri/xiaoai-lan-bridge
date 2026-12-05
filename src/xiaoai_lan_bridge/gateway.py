@@ -1,6 +1,7 @@
 """Asynchronous OpenAI-compatible chat client for the speaker bridge."""
 
 import asyncio
+import json
 import math
 import re
 from collections import OrderedDict
@@ -15,7 +16,7 @@ from .errors import GatewayError
 
 
 _MAX_DEVICE_HISTORIES = 128
-_THOUGHT_TAG = re.compile(r"<(/?)(?:think|thinking|analysis|reasoning)\b[^>]*>", re.I)
+_THOUGHT_TAG = re.compile(r"<(/?)(think|thinking|analysis|reasoning)\b[^>]*>", re.I)
 
 
 def _completion_url(base_url: str) -> str:
@@ -41,21 +42,22 @@ def _completion_url(base_url: str) -> str:
 def _without_reasoning(text: str) -> str:
     """Some gateways put private reasoning directly in the content string."""
     visible = []
-    depth = 0
+    stack: list[str] = []
     start = 0
     for tag in _THOUGHT_TAG.finditer(text):
+        name = tag.group(2).lower()
         if tag.group(1):
-            if depth:
-                depth -= 1
+            if stack:
+                if stack.pop() != name:
+                    raise GatewayError("网关回复的推理标记不完整，已跳过播报。")
             else:
-                # A closing tag alone can terminate an implicit reasoning prefix.
                 visible.clear()
         else:
-            if depth == 0:
+            if not stack:
                 visible.append(text[start:tag.start()])
-            depth += 1
+            stack.append(name)
         start = tag.end()
-    if depth == 0:
+    if not stack:
         visible.append(text[start:])
     return "".join(visible)
 
@@ -78,6 +80,8 @@ def _spoken_reply(payload: Any, limit: int) -> str:
         raise GatewayError("网关回复缺少文本。")
 
     text = _without_reasoning(content)
+    if len(text) > 8192 or any(0xD800 <= ord(char) <= 0xDFFF for char in text):
+        raise GatewayError("网关回复不适合直接播报。")
     text = re.sub(r"(?m)^[ \t]*(?:>[ \t]*)+", "", text)
     text = re.sub(r"(?m)^[ \t]*(?:`{3,}|~{3,})[ \t]*(?:[\w.+#-]+[ \t]*)?$", "", text)
     text = re.sub(r"(?m)^[ \t]*(?:[-*_][ \t]*){3,}$", "", text)
@@ -87,10 +91,12 @@ def _spoken_reply(payload: Any, limit: int) -> str:
     text = re.sub(r"(\*{1,3}|~~)(?=\S)(.+?)(?<=\S)\1", r"\2", text)
     # Underscores inside identifiers are ordinary English text.
     text = re.sub(r"(?<!\w)(_{1,3})(?=\S)(.+?)(?<=\S)\1(?!\w)", r"\2", text)
-    text = " ".join(text.split())
-    if not text.strip("`*_~#> -"):
+    text = " ".join(text.split())[:limit].rstrip()
+    # Check the delivered slice. Punctuation, invisible formatting and
+    # reasoning-only responses cannot supply a spoken turn to remember.
+    if not any(char.isalnum() for char in text):
         raise GatewayError("网关回复中没有可朗读的文本。")
-    return text[:limit].rstrip()
+    return text
 
 
 class ChatGateway:
@@ -104,7 +110,7 @@ class ChatGateway:
         timeout_seconds: float = 60,
         system_prompt: str = "",
         max_reply_chars: int = 200,
-        history_turns: int = 2,
+        history_turns: int = 0,
     ) -> None:
         self._url = _completion_url(base_url)
         if not model.strip():
@@ -163,9 +169,16 @@ class ChatGateway:
             async with session.post(self._url, json=body, allow_redirects=False) as response:
                 if not 200 <= response.status < 300:
                     raise GatewayError(f"网关返回 HTTP {response.status}。")
+                if response.content_type != "application/json" and not response.content_type.endswith("+json"):
+                    raise GatewayError("网关返回的 JSON 无效。")
+                buffer = bytearray()
+                async for chunk in response.content.iter_chunked(8192):
+                    if len(buffer) + len(chunk) > 64 * 1024:
+                        raise GatewayError("网关回复过长，已跳过本次播报。")
+                    buffer.extend(chunk)
                 try:
-                    payload = await response.json()
-                except (aiohttp.ContentTypeError, ValueError, RecursionError):
+                    payload = json.loads(buffer)
+                except (ValueError, RecursionError):
                     raise GatewayError("网关返回的 JSON 无效。") from None
         except TimeoutError:
             raise GatewayError("网关请求超时。") from None
@@ -174,6 +187,7 @@ class ChatGateway:
         return _spoken_reply(payload, self._max_reply_chars)
 
     async def answer(self, device_id: str, question: str) -> str:
+        """Generate from confirmed turns. The caller commits after TTS acceptance."""
         lock = self._locks.setdefault(device_id, asyncio.Lock())
         async with lock:
             messages = []
@@ -185,11 +199,14 @@ class ChatGateway:
                 messages.append({"role": "assistant", "content": previous_reply})
             messages.append({"role": "user", "content": question})
 
-            reply = await self._request(messages)
-            if self._history_turns:
-                turns = (*history, (question, reply))
-                self._history[device_id] = turns[-self._history_turns:]
-                self._history.move_to_end(device_id)
-                if len(self._history) > _MAX_DEVICE_HISTORIES:
-                    self._history.popitem(last=False)
-            return reply
+            return await self._request(messages)
+
+    def commit_turn(self, device_id: str, question: str, reply: str) -> None:
+        """Remember a turn whose target speaker acknowledged the TTS command."""
+        if not self._history_turns:
+            return
+        turns = (*self._history.get(device_id, ()), (question, reply))
+        self._history[device_id] = turns[-self._history_turns:]
+        self._history.move_to_end(device_id)
+        if len(self._history) > _MAX_DEVICE_HISTORIES:
+            self._history.popitem(last=False)

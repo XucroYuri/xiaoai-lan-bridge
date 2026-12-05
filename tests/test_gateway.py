@@ -132,7 +132,8 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         async with self.gateway(history_turns=2) as gateway:
             for device, question in (("A", "一"), ("B", "b1"), ("A", "二"),
                                      ("A", "三"), ("A", "四"), ("B", "b2")):
-                await gateway.answer(device, question)
+                reply = await gateway.answer(device, question)
+                gateway.commit_turn(device, question, reply)
         self.assertEqual(self.messages(), [
             [user("一")], [user("b1")],
             [user("一"), assistant("答 一"), user("二")],
@@ -143,17 +144,33 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_device_cache_evicts_the_least_recently_successful_device(self):
         with patch("xiaoai_lan_bridge.gateway._MAX_DEVICE_HISTORIES", 2):
-            async with self.gateway() as gateway:
+            async with self.gateway(history_turns=2) as gateway:
                 for device in ("A", "B", "A", "C", "B"):
-                    await gateway.answer(device, device)
+                    reply = await gateway.answer(device, device)
+                    gateway.commit_turn(device, device, reply)
         self.assertEqual(self.messages()[2], [user("A"), assistant("答 A"), user("A")])
         self.assertEqual(self.messages()[-1], [user("B")])
 
-    async def test_zero_turns_disables_history(self):
-        async with self.gateway(history_turns=0) as gateway:
-            await gateway.answer("A", "first")
-            await gateway.answer("A", "second")
-        self.assertEqual(self.messages(), [[user("first")], [user("second")]])
+    async def test_zero_turns_disables_history_by_default_and_when_requested(self):
+        for options in ({}, {'history_turns': 0}):
+            with self.subTest(options=options):
+                async with self.gateway(**options) as gateway:
+                    reply = await gateway.answer("A", "first")
+                    gateway.commit_turn("A", "first", reply)
+                    await gateway.answer("A", "second")
+                self.assertEqual(self.messages()[-2:], [[user("first")], [user("second")]])
+
+    async def test_model_success_without_confirmation_never_enters_history(self):
+        async with self.gateway(history_turns=2) as gateway:
+            self.assertEqual(await gateway.answer("A", "unconfirmed"), "答 unconfirmed")
+            reply = await gateway.answer("A", "confirmed")
+            gateway.commit_turn("A", "confirmed", reply)
+            await gateway.answer("A", "after")
+        self.assertEqual(self.messages(), [
+            [user("unconfirmed")],
+            [user("confirmed")],
+            [user("confirmed"), assistant("答 confirmed"), user("after")],
+        ])
 
     async def test_failed_responses_are_safe_and_do_not_enter_history(self):
         secret = "sensitive-fixture"
@@ -164,9 +181,13 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             web.json_response({"error": secret}), web.json_response({"choices": []}),
             completion(None, reasoning_content=secret), completion(f"<think>{secret}"),
             completion("\n ** ** \n"), completion([{"type": "reasoning", "text": secret}]),
+            completion("……！？"), completion("\u200b\u200c\u2060"), completion("。" * 200 + "你好"),
+            completion("<think>private</analysis>hidden"), completion("x" * 100_000),
+            completion("你好\ud800"),
         ]
-        async with self.gateway(api_key=secret) as gateway:
-            await gateway.answer("A", "before")
+        async with self.gateway(api_key=secret, history_turns=2) as gateway:
+            reply = await gateway.answer("A", "before")
+            gateway.commit_turn("A", "before", reply)
             for response in failures:
                 self.responses.append(response)
                 with self.subTest(status=response.status), self.assertRaises(GatewayError) as caught:
@@ -184,8 +205,10 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             {"type": "text", "text": "隐式推理</think>**你好**，"},
             {"type": "text", "text": "<think>秘密<think>嵌套</think>秘密</think>English!"},
         ], reasoning_content="private"))
-        async with self.gateway(max_reply_chars=6) as gateway:
-            self.assertEqual(await gateway.answer("A", "q"), "你好，Eng")
+        async with self.gateway(max_reply_chars=6, history_turns=2) as gateway:
+            reply = await gateway.answer("A", "q")
+            self.assertEqual(reply, "你好，Eng")
+            gateway.commit_turn("A", "q", reply)
             await gateway.answer("A", "q2")
         self.assertEqual(self.messages()[-1], [user("q"), assistant("你好，Eng"), user("q2")])
 
@@ -202,8 +225,13 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
 
         self.handler = respond
         try:
-            async with self.gateway() as gateway, asyncio.TaskGroup() as tasks:
-                first = tasks.create_task(gateway.answer("A", "first"))
+            async with self.gateway(history_turns=2) as gateway, asyncio.TaskGroup() as tasks:
+                async def confirm_first():
+                    reply = await gateway.answer("A", "first")
+                    gateway.commit_turn("A", "first", reply)
+                    return reply
+
+                first = tasks.create_task(confirm_first())
                 await asyncio.wait_for(first_started.wait(), 3)
                 second = tasks.create_task(gateway.answer("A", "second"))
                 self.assertEqual(await asyncio.wait_for(gateway.answer("B", "other"), 3), "OTHER")
@@ -225,7 +253,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             return completion("ok")
 
         self.handler = respond
-        async with self.gateway() as gateway, asyncio.TaskGroup() as tasks:
+        async with self.gateway(history_turns=2) as gateway, asyncio.TaskGroup() as tasks:
             pending = tasks.create_task(gateway.answer("A", "cancel"))
             try:
                 await asyncio.wait_for(started.wait(), 3)
@@ -247,7 +275,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
 
         self.handler = respond
         try:
-            async with self.gateway(timeout_seconds=0.15) as gateway:
+            async with self.gateway(timeout_seconds=0.15, history_turns=2) as gateway:
                 with self.assertRaisesRegex(GatewayError, "超时"):
                     await gateway.answer("A", "slow")
                 release.set()
