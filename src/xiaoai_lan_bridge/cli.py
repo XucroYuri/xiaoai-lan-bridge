@@ -90,6 +90,8 @@ async def _execute(args: argparse.Namespace) -> None:
         return
     needs_gateway = args.command == "diagnose-gateway" or (args.command == "run" and not args.dry_run)
     config = load_config(args.config, require_speakers=False, require_gateway=needs_gateway)
+    if args.command == "run" and not args.dry_run and not config.speakers:
+        raise ConfigurationError("请在本机面板试播并确认想启用的音箱。命令行直接运行需要显式配置已验收的 [[speakers]]。")
 
     if args.command == "diagnose-gateway":
         if not args.prompt.strip() or len(args.prompt) > config.max_question_chars:
