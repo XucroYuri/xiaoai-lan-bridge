@@ -105,7 +105,12 @@ async def _execute(args: argparse.Namespace) -> None:
     if args.command == "login":
         username, secret = _read_credentials(args.username)
         async with XiaomiClient(config.token_path, username, secret, allow_login=True) as xiaomi:
-            speakers = await xiaomi.list_speakers()
+            try:
+                speakers = await xiaomi.list_speakers()
+            except LoginRequired:
+                raise LoginRequired("会话文件已保存，但音箱列表未接受这次授权。请在米家 App 核对绑定账号。") from None
+            except BridgeError as exc:
+                raise BridgeError(f"会话文件已保存，读取音箱列表失败。{exc}") from None
         print(f"小米会话已保存，可见 {len(speakers)} 台音箱。")
         return
 

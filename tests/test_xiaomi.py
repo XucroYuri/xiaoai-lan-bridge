@@ -448,7 +448,7 @@ class XiaomiTests(unittest.IsolatedAsyncioTestCase):
             seeds.append(account.token.get('passToken'))
             if data is not None:
                 self.assertEqual(data['sid'], 'micoapi')
-                return {'code': 0, 'notificationUrl': 'fixture'}
+                return {'code': 0, 'notificationUrl': '/fe/service/identity/authStart?context=fixture'}
             if len(seeds) == 1:
                 return challenge
             self.assertEqual(uri, 'serviceLogin?sid=xiaomiio&_json=true')

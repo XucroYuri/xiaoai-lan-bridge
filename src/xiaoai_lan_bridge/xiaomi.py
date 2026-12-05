@@ -21,6 +21,7 @@ from miservice import MiAccount, MiIOService, MiNAService
 
 from .errors import BridgeError, ConfigurationError, LoginRequired, XiaomiError
 from .models import Speaker, VoiceEvent
+from .passport import InteractiveAccount, PassportFlow
 
 
 _CONVERSATION_URL = 'https://userprofile.mina.mi.com/device_profile/v2/conversation'
@@ -250,20 +251,23 @@ class _Account(MiAccount):
         token = (self.token or {}).copy()
         # Both grants share the SDK's in-memory passToken and OTP cookies.
         with _private_cloud_logs():
-            async with aiohttp.ClientSession(timeout=_TIMEOUT) as session:
-                auth = MiAccount(session, self.username, self.password, token_store=None, otp_callback=_read_otp)
+            flow = PassportFlow()
+            async with aiohttp.ClientSession(timeout=_TIMEOUT, trace_configs=[flow.trace()]) as session:
+                auth = InteractiveAccount(session, self.username, self.password, token_store=None, otp_callback=_read_otp)
+                auth.flow = flow
                 if 'deviceId' in token:
                     auth.token = {'deviceId': token['deviceId']}
                 for service in (sid, *other_sids):
+                    flow.stage, flow.hint = '连接小米账号服务', ''
                     try:
                         granted = await auth.login(service)
                     except Exception:
-                        raise LoginRequired(_LOGIN_REQUIRED) from None
+                        raise flow.diagnostic(service) from None
                     if not granted or not _has_service(auth.token, service):
-                        raise LoginRequired(_LOGIN_REQUIRED)
+                        raise flow.diagnostic(service)
                     device_id = _identifier(auth.token.get('deviceId'))
                     if not device_id:
-                        raise LoginRequired(_LOGIN_REQUIRED)
+                        raise flow.diagnostic(service)
                     user = auth.token['userId']
                     if 'userId' in token and _decimal_or_identifier(token['userId']) != _decimal_or_identifier(user):
                         raise LoginRequired('小米授权返回了不同的账号，请重新登录。')
