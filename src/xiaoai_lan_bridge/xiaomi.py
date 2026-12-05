@@ -36,7 +36,7 @@ _MAX_RECORDS = 64
 _MAX_REQUEST_ID = 256
 _SURROGATE = re.compile(r'[\ud800-\udfff]')
 _AUTH_MESSAGE = re.compile(
-    r'(?:auth(?:entication)? failed|login required|not logged in|session expired|'
+    r'auth(?:entication)? failed(?=$|[,.:])|(?:login required|not logged in|session expired|'
     r'(?:invalid|expired) (?:service ?)?token|(?:service ?)?token (?:invalid|expired))\b', re.I,
 )
 _SERVICES = ('micoapi', 'xiaomiio')
@@ -190,13 +190,14 @@ async def _read_json_body(response: aiohttp.ClientResponse) -> object:
     if encoding not in ('identity', 'gzip', 'deflate'):
         raise XiaomiError(_INVALID_RESPONSE)
     # Bound the decoder's output itself, including on older supported aiohttp releases.
-    decoder = None if encoding == 'identity' else zlib.decompressobj(31 if encoding == 'gzip' else 15)
+    wbits = zlib.MAX_WBITS + (16 if encoding == 'gzip' else 0)
+    decoder = zlib.decompressobj(wbits) if encoding != 'identity' else None
     raw = bytearray()
     received = 0
     try:
         async for chunk in response.content.iter_chunked(16 * 1024):
             received += len(chunk)
-            if received > _MAX_RESPONSE_BYTES:
+            if received > 2 * _MAX_RESPONSE_BYTES:
                 raise XiaomiError(_INVALID_RESPONSE)
             if decoder:
                 chunk = decoder.decompress(chunk, _MAX_RESPONSE_BYTES + 1 - len(raw))

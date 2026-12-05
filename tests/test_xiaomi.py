@@ -200,7 +200,8 @@ class XiaomiTests(unittest.IsolatedAsyncioTestCase):
         for encoding, wbits in [('identity', None), ('gzip', 31), ('deflate', 15)]:
             with self.subTest(encoding=encoding):
                 wire = [zlib.compress(body, wbits=wbits) if wbits else body for body in (at_limit, at_limit + b' ')]
-                responses = [reply(payload, encoding=encoding, chunk_size=8191) for payload in wire]
+                chunk_size = 17 if wbits else 8191
+                responses = [reply(payload, encoding=encoding, chunk_size=chunk_size) for payload in wire]
                 with patch.object(aiohttp.ClientSession, 'request', side_effect=responses):
                     self.assertEqual(await client.conversation(FIRST), [VoiceEvent(FIRST.mina_id, '你好 🌤', 1)])
                     with self.assertRaises(XiaomiError):
@@ -403,7 +404,8 @@ class XiaomiTests(unittest.IsolatedAsyncioTestCase):
         private = 'private-device-denial-fixture'
         denied = [reply(status=403), reply({'code': 403, 'message': 'auth failed ' + private}),
                   reply({'code': '403', 'message': private}),
-                  reply({'code': 17, 'message': 'device authorization denied ' + private})]
+                  reply({'code': 17, 'message': 'device authorization denied ' + private}),
+                  reply({'code': 18, 'message': 'auth failed for this device ' + private})]
         with patch.object(aiohttp.ClientSession, 'request', side_effect=[*denied, reply({'data': {'records': []}})]) as http:
             for _ in denied:
                 with self.assertRaises(XiaomiError) as failure:
@@ -462,7 +464,7 @@ class XiaomiTests(unittest.IsolatedAsyncioTestCase):
         with (patch.object(MiAccount, '_serviceLogin', new=service_login),
               patch.object(MiAccount, '_verify_otp', new=verify_otp),
               patch.object(MiAccount, '_securityTokenService', side_effect=[TOKEN[s][1] for s in ('micoapi', 'xiaomiio')]),
-              patch('miservice.miaccount.get_random', return_value=TOKEN['deviceId'].lower()),
+              patch('miservice.miaccount.get_random', return_value=TOKEN['deviceId']),
               patch('xiaoai_lan_bridge.xiaomi.getpass', return_value=' fixture-otp ') as otp):
             async with XiaomiClient(self.path, 'user', 'synthetic-login-value', allow_login=True):
                 pass
