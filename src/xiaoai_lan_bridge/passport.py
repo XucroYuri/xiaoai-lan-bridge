@@ -105,7 +105,8 @@ class PassportFlow:
                     '/identity/auth/verifyPhone', '/identity/auth/verifyEmail'):
                 body = parse_resp(await response.read())
                 location = body.get('location') if isinstance(body, dict) else None
-                if response.status != 200 or not isinstance(location, str) or not location or body.get('code') != 0:
+                code = body.get('code') if isinstance(body, dict) else None
+                if response.status != 200 or type(code) is not int or code != 0 or not isinstance(location, str) or not location:
                     raise LoginRequired('验证码未验证成功。')
                 self.stage = '验证码已通过，恢复小米会话'
                 self.hint = '小米已接收验证码，等待账号服务返回授权。'
@@ -182,7 +183,8 @@ class InteractiveAccount(MiAccount):
             self.flow.stage = '验证码通过后获取服务授权'
             self.flow.hint = '小米已接收验证码，但尚未返回此服务的有效授权。'
             grant = await self._serviceLogin(f'serviceLogin?sid={sid}&_json=true')
-            if (not isinstance(grant, dict) or grant.get('code') != 0 or grant.get('notificationUrl')
+            code = grant.get('code') if isinstance(grant, dict) else None
+            if (type(code) is not int or code != 0 or grant.get('notificationUrl')
                     or not _matches_callback(grant.get('location', ''), self.flow.callback)):
                 raise LoginRequired(self.flow.hint) from None
             return grant

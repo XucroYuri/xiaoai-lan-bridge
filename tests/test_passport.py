@@ -101,6 +101,7 @@ class PassportTests(unittest.IsolatedAsyncioTestCase):
         origin = 'https://account.xiaomi.com'
         url = URL(origin + '/identity/auth/verifyPhone')
         for body, valid in [(b'{"code":1,"location":"/next"}', False),
+                            (b'{"code":false,"location":"/next"}', False),
                             (b'{"code":0,"location":"/next"}', True)]:
             response = SimpleNamespace(url=url, status=200, read=AsyncMock(return_value=body))
             event = SimpleNamespace(response=response, method='POST', url=url)
