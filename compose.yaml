@@ -1,0 +1,14 @@
+services:
+  bridge:
+    build:
+      context: .
+      args:
+        PYTHON_IMAGE: "${XIAOAI_PYTHON_IMAGE:-python:3.12-slim}"
+    network_mode: host
+    user: "${XIAOAI_UID:-1000}:${XIAOAI_GID:-1000}"
+    environment:
+      XIAOAI_AI_API_KEY: "${XIAOAI_AI_API_KEY:-}"
+    volumes:
+      - ./bridge.toml:/app/bridge.toml:ro
+      - ./data:/app/data
+    restart: "on-failure:3"
