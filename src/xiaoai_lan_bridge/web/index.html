@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#edf4f0">
+  <meta name="home-action" content="{{CSRF_TOKEN}}">
+  <title>家中助手</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">跳到设置</a>
+  <header class="topbar">
+    <div class="frame topbar-inner"><span class="brand">家中助手</span><span id="demo" class="demo" hidden>演示</span></div>
+  </header>
+  <main class="frame" id="main" tabindex="-1">
+    <section class="lead" aria-labelledby="headline">
+      <div class="state-marker" id="marker" aria-hidden="true"></div>
+      <h1 id="headline" tabindex="-1">检查设置…</h1>
+      <p id="explanation">查询这台主机上的连接状态。</p>
+      <div class="command" id="instruction" hidden><code id="command" translate="no"></code><button id="copy" class="secondary" type="button">复制命令</button></div>
+      <div class="controls">
+        <button id="primary" type="button" hidden></button>
+      </div>
+      <p class="feedback" id="feedback" role="status" aria-live="polite" aria-atomic="true"></p>
+    </section>
+    <section id="rooms" aria-labelledby="rooms-title" hidden>
+      <h2 id="rooms-title">音箱</h2>
+      <ul id="devices" class="device-list"></ul>
+    </section>
+    <section id="phrase" class="use" aria-labelledby="phrase-title" hidden>
+      <h2 id="phrase-title">想问助手时</h2>
+      <p id="voice-example" class="voice-example"></p>
+      <p class="voice-note">等回复时可以说「小爱同学，取消回答」。小爱自己的回答仍按原来的方式播放。</p>
+    </section>
+  </main>
+  <noscript><p class="frame">此页需要 JavaScript。也可以在主机使用 <code>xiaoai-lan --help</code>。</p></noscript>
+</body>
+</html>

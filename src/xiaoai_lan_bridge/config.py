@@ -5,7 +5,7 @@ import os
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from .errors import ConfigurationError
 
@@ -34,6 +34,34 @@ class BridgeConfig:
     system_prompt: str
     max_reply_chars: int
     history_turns: int
+    allow_external_voice: bool = False
+
+
+def suggested_speakers(hardware: Iterable[str]) -> tuple[SpeakerConfig, ...]:
+    available = {model.upper() for model in hardware}
+    return tuple(
+        SpeakerConfig(name, physical_model)
+        for name, physical_model, aliases in (
+            ("初代", "MDZ-25-DA", {"S12", "S12A", "MDZ-25-DA"}),
+            ("Play", "L05B", {"L05B"}),
+            ("触屏", "LX04", {"LX04"}),
+        )
+        if available & aliases
+    )
+
+
+def initialize_config(path: Path) -> bool:
+    """Make a minimal private settings file, preserving an existing file."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write('[gateway]\nmodel = "auto"\n')
+    except FileExistsError:
+        return False
+    except OSError:
+        raise ConfigurationError("无法保存本机设置。请检查目录的写入权限。") from None
+    return True
 
 
 def _table(root: dict[str, Any], key: str) -> dict[str, Any]:
@@ -114,9 +142,12 @@ def load_config(
         raise ConfigurationError("api_key_env 必须是环境变量名称。")
     if "api_key" in gateway:
         raise ConfigurationError("请通过 api_key_env 指定密钥环境变量，避免把密钥写入 TOML。")
-    model = _optional_string(gateway, "model")
-    if require_gateway and not model:
-        raise ConfigurationError("请填写 gateway.model，可从网关的 /v1/models 查询。")
+    model = _optional_string(gateway, "model") or "auto"
+    allow_external_voice = gateway.get("allow_external_voice", False)
+    if not isinstance(allow_external_voice, bool):
+        raise ConfigurationError("allow_external_voice 必须是 true 或 false。")
+    if require_gateway and allow_external_voice and model == "auto":
+        raise ConfigurationError("使用可转发到外部的网关时，请填写明确的 gateway.model。")
     return BridgeConfig(
         token_path=token_path,
         speakers=tuple(speakers),
@@ -128,7 +159,11 @@ def load_config(
         gateway_model=model,
         gateway_api_key=os.environ.get(key_name, ""),
         gateway_timeout=_number(gateway, "timeout_seconds", 90, 1, 600),
-        system_prompt=_string(gateway, "system_prompt", "请用简洁、适合语音朗读的中文回答。"),
+        system_prompt=_string(
+            gateway, "system_prompt",
+            "请用适合全家收听的简短中文口语回答。不要索取账号、住址、号码等私人信息。",
+        ),
         max_reply_chars=_integer(gateway, "max_reply_chars", 200, 10, 2000),
         history_turns=_integer(gateway, "history_turns", 0, 0, 20),
+        allow_external_voice=allow_external_voice,
     )

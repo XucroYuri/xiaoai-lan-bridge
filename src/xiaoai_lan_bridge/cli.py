@@ -9,9 +9,11 @@ import os
 import sys
 from pathlib import Path
 
-from .config import BridgeConfig, load_config
+from .config import BridgeConfig, initialize_config, load_config, suggested_speakers
 from .errors import BridgeError, ConfigurationError, LoginRequired
 from .gateway import ChatGateway
+from .instance import exclusive_voice
+from .routing import resolve_voice_gateway
 from .runtime import BridgeRuntime, select_speakers
 from .xiaomi import XiaomiClient
 
@@ -20,7 +22,11 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="xiaoai-lan", description="小爱音箱局域网 AI 语音桥")
     parser.add_argument("--config", type=Path, default=Path("bridge.toml"), help="TOML 配置文件")
     sub = parser.add_subparsers(dest="command", required=True)
-    login = sub.add_parser("login", help="交互登录小米并保存本地会话")
+    sub.add_parser("init", help="初次使用时准备本机设置")
+    panel = sub.add_parser("panel", help="在本机打开设置和试播面板")
+    panel.add_argument("--port", type=int, default=8765, help="本机面板端口")
+    panel.add_argument("--demo", action="store_true", help="使用演示设备，无需连接小米")
+    login = sub.add_parser("login", help="在终端连接小米音箱")
     login.add_argument("--username", help="小米账号。省略时在终端输入。")
     devices = sub.add_parser("devices", help="列出小米账号可见的音箱")
     devices.add_argument("--show-ids", action="store_true", help="额外显示设备编号，便于手工匹配")
@@ -37,10 +43,10 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _make_gateway(config: BridgeConfig) -> ChatGateway:
+def _make_gateway(config: BridgeConfig, model: str | None = None) -> ChatGateway:
     return ChatGateway(
         config.gateway_base_url,
-        config.gateway_model,
+        model or config.gateway_model,
         api_key=config.gateway_api_key,
         timeout_seconds=config.gateway_timeout,
         system_prompt=config.system_prompt,
@@ -67,14 +73,29 @@ def _read_credentials(username_argument: str | None) -> tuple[str, str]:
 
 
 async def _execute(args: argparse.Namespace) -> None:
-    checking_devices = args.command in {"run", "check", "test-tts"}
+    if args.command == "init":
+        created = initialize_config(args.config)
+        print("本机设置已创建。" if created else "已保留现有设置。")
+        print("运行 xiaoai-lan panel 打开本机设置。")
+        return
+    if args.command == "panel":
+        from .panel import serve_panel
+        if not 1 <= args.port <= 65535:
+            raise ConfigurationError("面板端口必须在 1 到 65535 之间。")
+        print(f"请在这台主机的浏览器打开 http://127.0.0.1:{args.port}/", flush=True)
+        try:
+            await serve_panel(args.config, port=args.port, demo=args.demo)
+        except OSError:
+            raise ConfigurationError("无法打开本机面板，请检查是否已有实例，或使用 --port 选择空闲端口。") from None
+        return
     needs_gateway = args.command == "diagnose-gateway" or (args.command == "run" and not args.dry_run)
-    config = load_config(args.config, require_speakers=checking_devices, require_gateway=needs_gateway)
+    config = load_config(args.config, require_speakers=False, require_gateway=needs_gateway)
 
     if args.command == "diagnose-gateway":
         if not args.prompt.strip() or len(args.prompt) > config.max_question_chars:
             raise ConfigurationError("测试问题不能为空，也不能超过 max_question_chars。")
-        async with _make_gateway(config) as gateway:
+        model = await resolve_voice_gateway(config)
+        async with _make_gateway(config, model) as gateway:
             answer = await gateway.answer("cli-probe", args.prompt)
         print(f"网关已返回文本：{answer}")
         return
@@ -99,7 +120,8 @@ async def _execute(args: argparse.Namespace) -> None:
             return
 
         name = args.name if args.command == "test-tts" else args.only
-        targets = tuple(item for item in config.speakers if name is None or item.name == name)
+        configured = config.speakers or suggested_speakers(device.hardware for device in discovered)
+        targets = tuple(item for item in configured if name is None or item.name == name)
         if not targets:
             raise ConfigurationError("未找到指定的配置名称，请检查 [[speakers]] 中的 name。")
         selected = select_speakers(targets, discovered)
@@ -119,8 +141,10 @@ async def _execute(args: argparse.Namespace) -> None:
         if args.dry_run:
             await BridgeRuntime(config, selected, xiaomi, None, dry_run=True).run()
         else:
-            async with _make_gateway(config) as gateway:
-                await BridgeRuntime(config, selected, xiaomi, gateway).run()
+            with exclusive_voice(config.token_path):
+                model = await resolve_voice_gateway(config)
+                async with _make_gateway(config, model) as gateway:
+                    await BridgeRuntime(config, selected, xiaomi, gateway).run()
 
 
 def main() -> int:
