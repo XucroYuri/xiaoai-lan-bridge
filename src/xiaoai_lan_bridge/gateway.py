@@ -36,6 +36,9 @@ def _completion_url(base_url: str) -> str:
         valid = False
     if not valid:
         raise GatewayError("网关基础地址无效。")
+    if parts.scheme == 'http' and parts.hostname == 'localhost':
+        netloc = '127.0.0.1' if parts.port is None else f'127.0.0.1:{parts.port}'
+        base_url = parts._replace(netloc=netloc).geturl()
     return base_url.rstrip("/") + "/chat/completions"
 
 

@@ -245,6 +245,10 @@ class _Panel:
         return self.devices[device_id]
 
     async def _test(self, device: _Device, requested_at: float) -> str:
+        if not self.demo:
+            await self._check_local()
+            if self.devices.get(device.id) is not device:
+                raise _ActionError("音箱已变更，请重新检查连接。")
         item = device.selected
         target = (item.speaker.mina_id, item.speaker.miot_did)
         if requested_at - self.recent_tests.get(target, float("-inf")) < _TEST_INTERVAL:
